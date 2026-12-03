@@ -47,7 +47,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Download tested provider JAR
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: keycloak-providers-jar
 
@@ -101,7 +101,7 @@ jobs:
       BRANCH: providers-${{ github.run_number }}-v${{ needs.version.outputs.version }}
     steps:
       - name: Checkout dbildungs-iam-keycloak
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           repository: dbildungsplattform/dbildungs-iam-keycloak
           ref: ${{ env.KEYCLOAK_REPO_REF }}
