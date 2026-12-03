@@ -84,18 +84,32 @@ jobs:
           # GITHUB_TOKEN cannot push there, and its pushes would not trigger the Dev Pipeline.
           token: ${{ secrets.KEYCLOAK_REPO_TOKEN }}
 
-      - name: Pin provider release
-        run: ./scripts/update-providers-version.sh "$VERSION" "$SHA256"
-
-      - name: Push branch and open PR
+      - name: Pin provider release and open PR
         env:
           GH_TOKEN: ${{ secrets.KEYCLOAK_REPO_TOKEN }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$BRANCH"
-          git commit -am "Update keycloak-providers to $VERSION"
-          git push origin "$BRANCH"
-          gh pr create --base "$KEYCLOAK_REPO_REF" --head "$BRANCH" \
-            --title "Update keycloak-providers to $VERSION" \
-            --body "Pins [keycloak-providers $GITHUB_REF_NAME]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME) (sha256 \`$SHA256\`). Opened by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+
+          # A re-run keeps github.run_number, so the branch may already exist from an earlier attempt.
+          branch_status=0
+          git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null || branch_status=$?
+          case "$branch_status" in
+            0) echo "Branch $BRANCH already exists, reusing it." ;;
+            2)
+              git switch -c "$BRANCH"
+              ./scripts/update-providers-version.sh "$VERSION" "$SHA256"
+              git commit -am "Update keycloak-providers to $VERSION"
+              git push origin "$BRANCH"
+              ;;
+            *) echo "Could not query origin for $BRANCH." >&2; exit "$branch_status" ;;
+          esac
+
+          PR_URL=$(gh pr list --head "$BRANCH" --base "$KEYCLOAK_REPO_REF" --state open --json url --jq '.[0].url // empty')
+          if [[ -n "$PR_URL" ]]; then
+            echo "Pull request already exists: $PR_URL"
+          else
+            gh pr create --base "$KEYCLOAK_REPO_REF" --head "$BRANCH" \
+              --title "Update keycloak-providers to $VERSION" \
+              --body "Pins [keycloak-providers $GITHUB_REF_NAME]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME) (sha256 \`$SHA256\`). Opened by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          fi
