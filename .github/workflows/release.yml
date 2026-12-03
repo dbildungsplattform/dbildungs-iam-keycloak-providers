@@ -42,7 +42,7 @@ jobs:
     permissions:
       contents: write
     outputs:
-      sha256: ${{ steps.checksum.outputs.sha256 }}
+      sha256: ${{ steps.release.outputs.sha256 }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
@@ -51,20 +51,44 @@ jobs:
         with:
           name: keycloak-providers-jar
 
-      - id: checksum
-        name: Create checksum
-        run: |
-          JAR="keycloak-providers-$VERSION.jar"
-          sha256sum "$JAR" > "$JAR.sha256"
-          echo "sha256=$(cut -d' ' -f1 "$JAR.sha256")" >> "$GITHUB_OUTPUT"
-
-      - name: Create release
+      # Idempotent so that re-runs can complete a partially created release.
+      - id: release
+        name: Create or complete release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
-            "keycloak-providers-$VERSION.jar" "keycloak-providers-$VERSION.jar.sha256"
+          JAR="keycloak-providers-$VERSION.jar"
+          SUM="$JAR.sha256"
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > release.json 2> view.err; then
+            grep -qi "release not found" view.err || { cat view.err >&2; exit 1; }
+            sha256sum "$JAR" > "$SUM"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG" "$JAR" "$SUM"
+          else
+            has_asset() { jq -e --arg n "$1" 'any(.assets[]; .name == $n)' release.json >/dev/null; }
+            if has_asset "$JAR"; then
+              # Never overwrite a published JAR; it may already be pinned by checksum.
+              mkdir published
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$JAR" --dir published
+              (cd published && sha256sum "$JAR" > "$SUM")
+              if has_asset "$SUM"; then
+                gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$SUM" --output published.sha256
+                cmp -s published.sha256 "published/$SUM" || { echo "Published $SUM does not match the published JAR." >&2; exit 1; }
+              else
+                gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "published/$SUM"
+              fi
+              cp "published/$SUM" "$SUM"
+            else
+              sha256sum "$JAR" > "$SUM"
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$JAR" "$SUM"
+            fi
+            if [[ "$(jq -r .isDraft release.json)" == "true" ]]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            fi
+          fi
+
+          echo "sha256=$(cut -d' ' -f1 "$SUM")" >> "$GITHUB_OUTPUT"
 
   bump-keycloak:
     name: Open PR in dbildungs-iam-keycloak
