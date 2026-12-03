@@ -2,8 +2,9 @@ name: Provider Tests
 
 on:
   push:
+    # Other branches are tested via pull_request; testing pushes too would run every check twice.
     branches:
-      - "**"
+      - main
   pull_request:
   workflow_dispatch:
   workflow_call:

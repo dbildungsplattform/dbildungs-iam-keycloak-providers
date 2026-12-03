@@ -60,7 +60,7 @@ KEYCLOAK_IMAGE=spsh-keycloak-itest:local \
 
 `--build-context spsh-providers=<dir>` replaces the provider release pinned in the `dbildungs-iam-keycloak` Dockerfile with `<dir>/keycloak-providers.jar`. Set `KEYCLOAK_PORT` if port 8080 is in use and `KEEP_CONTAINERS=1` to inspect the containers afterwards.
 
-CI ([`provider-tests.yml`](./.github/workflows/provider-tests.yml)) runs the unit tests, the script tests and the integration test on every push and pull request. The integration job also fails if `keycloak.version` in `pom.xml` differs from the Keycloak version of the `dbildungs-iam-keycloak` Dockerfile. `dbildungs-iam-keycloak` runs the same integration test against its own image before publishing it.
+CI ([`provider-tests.yml`](./.github/workflows/provider-tests.yml)) runs the unit tests, the script tests and the integration test for pull requests and pushes to `main`. Other branches can be tested via *Run workflow* (`workflow_dispatch`). The integration job also fails if `keycloak.version` in `pom.xml` differs from the Keycloak version of the `dbildungs-iam-keycloak` Dockerfile. `dbildungs-iam-keycloak` runs the same integration test against its own image before publishing it.
 
 ## Building the Provider
 
