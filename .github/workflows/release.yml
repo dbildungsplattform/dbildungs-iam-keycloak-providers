@@ -1,0 +1,140 @@
+name: Release Provider
+
+# Push a SemVer tag (e.g. v1.9.0) on main to release the provider:
+# tests -> GitHub Release with the tested JAR and its SHA256 -> PR in dbildungs-iam-keycloak that pins the release.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  # Per tag: a shared group keeps only one pending run, so queued releases would be cancelled.
+  group: provider-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  KEYCLOAK_REPO_REF: ${{ vars.KEYCLOAK_REPO_REF || 'main' }}
+
+jobs:
+  version:
+    name: Determine version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Tests
+    needs: version
+    uses: ./.github/workflows/provider-tests.yml
+    with:
+      revision: ${{ needs.version.outputs.version }}
+
+  release:
+    name: Publish GitHub Release
+    needs: [version, tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.release.outputs.sha256 }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Download tested provider JAR
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: keycloak-providers-jar
+
+      # Idempotent so that re-runs can complete a partially created release.
+      - id: release
+        name: Create or complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          JAR="keycloak-providers-$VERSION.jar"
+          SUM="$JAR.sha256"
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > release.json 2> view.err; then
+            grep -qi "release not found" view.err || { cat view.err >&2; exit 1; }
+            sha256sum "$JAR" > "$SUM"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$TAG" "$JAR" "$SUM"
+          else
+            has_asset() { jq -e --arg n "$1" 'any(.assets[]; .name == $n)' release.json >/dev/null; }
+            if has_asset "$JAR"; then
+              # Never overwrite a published JAR; it may already be pinned by checksum.
+              mkdir published
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$JAR" --dir published
+              (cd published && sha256sum "$JAR" > "$SUM")
+              if has_asset "$SUM"; then
+                gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$SUM" --output published.sha256
+                cmp -s published.sha256 "published/$SUM" || { echo "Published $SUM does not match the published JAR." >&2; exit 1; }
+              else
+                gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "published/$SUM"
+              fi
+              cp "published/$SUM" "$SUM"
+            else
+              sha256sum "$JAR" > "$SUM"
+              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$JAR" "$SUM"
+            fi
+            if [[ "$(jq -r .isDraft release.json)" == "true" ]]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            fi
+          fi
+
+          echo "sha256=$(cut -d' ' -f1 "$SUM")" >> "$GITHUB_OUTPUT"
+
+  bump-keycloak:
+    name: Open PR in dbildungs-iam-keycloak
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA256: ${{ needs.release.outputs.sha256 }}
+      # Branch must start with "<letters>-<digits>" for the dbildungs-iam-keycloak Dev Pipeline (ticket/namespace extraction).
+      BRANCH: providers-${{ github.run_number }}-v${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout dbildungs-iam-keycloak
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: dbildungsplattform/dbildungs-iam-keycloak
+          ref: ${{ env.KEYCLOAK_REPO_REF }}
+          # Fine-grained token with contents and pull-requests write access on dbildungs-iam-keycloak.
+          # GITHUB_TOKEN cannot push there, and its pushes would not trigger the Dev Pipeline.
+          token: ${{ secrets.KEYCLOAK_REPO_TOKEN }}
+
+      - name: Pin provider release and open PR
+        env:
+          GH_TOKEN: ${{ secrets.KEYCLOAK_REPO_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # A re-run keeps github.run_number, so the branch may already exist from an earlier attempt.
+          branch_status=0
+          git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null || branch_status=$?
+          case "$branch_status" in
+            0) echo "Branch $BRANCH already exists, reusing it." ;;
+            2)
+              git switch -c "$BRANCH"
+              ./scripts/update-providers-version.sh "$VERSION" "$SHA256"
+              git commit -am "Update keycloak-providers to $VERSION"
+              git push origin "$BRANCH"
+              ;;
+            *) echo "Could not query origin for $BRANCH." >&2; exit "$branch_status" ;;
+          esac
+
+          PR_URL=$(gh pr list --head "$BRANCH" --base "$KEYCLOAK_REPO_REF" --state open --json url --jq '.[0].url // empty')
+          if [[ -n "$PR_URL" ]]; then
+            echo "Pull request already exists: $PR_URL"
+          else
+            gh pr create --base "$KEYCLOAK_REPO_REF" --head "$BRANCH" \
+              --title "Update keycloak-providers to $VERSION" \
+              --body "Pins [keycloak-providers $GITHUB_REF_NAME]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME) (sha256 \`$SHA256\`). Opened by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          fi

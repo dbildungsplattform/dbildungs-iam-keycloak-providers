@@ -2,11 +2,26 @@ name: Provider Tests
 
 on:
   push:
+    # Other branches are tested via pull_request; testing pushes too would run every check twice.
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      revision:
+        description: "Provider version to build (Maven -Drevision)"
+        type: string
+        default: "0.0.0-SNAPSHOT"
 
 permissions:
   contents: read
+
+env:
+  # dbildungs-iam-keycloak branch whose Dockerfile and dev realm are tested against.
+  # Set the repository variable KEYCLOAK_REPO_REF to test against (and open bump PRs for) another branch.
+  KEYCLOAK_REPO_REF: ${{ vars.KEYCLOAK_REPO_REF || 'main' }}
+  REVISION: ${{ inputs.revision || '0.0.0-SNAPSHOT' }}
 
 jobs:
   tests:
@@ -16,22 +31,77 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
 
       - name: Run provider tests
-        run: mvn -B --no-transfer-progress clean test
+        run: mvn -B --no-transfer-progress clean test -Drevision="$REVISION"
+
+      - name: Run script tests
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
 
       - name: Upload test reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: provider-test-reports
           path: target/surefire-reports/
           if-no-files-found: ignore
+
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Checkout dbildungs-iam-keycloak
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: dbildungsplattform/dbildungs-iam-keycloak
+          ref: ${{ env.KEYCLOAK_REPO_REF }}
+          path: dbildungs-iam-keycloak
+
+      - name: Check Keycloak version
+        run: ./scripts/check-keycloak-version.sh dbildungs-iam-keycloak/Dockerfile
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build provider JAR
+        run: |
+          mvn -B --no-transfer-progress clean package -DskipTests -Drevision="$REVISION"
+          mkdir -p target/spsh-providers
+          cp "target/keycloak-providers-$REVISION.jar" target/spsh-providers/keycloak-providers.jar
+
+      - name: Build dbildungs-iam-keycloak image with this provider JAR
+        run: |
+          docker build --target development \
+            --build-context spsh-providers=target/spsh-providers \
+            -t spsh-keycloak-itest:local dbildungs-iam-keycloak
+
+      - name: Run integration tests
+        env:
+          KEYCLOAK_IMAGE: spsh-keycloak-itest:local
+          REALM_FILE: dbildungs-iam-keycloak/charts/dbildungs-iam-keycloak/dev-realm-spsh.json
+          PROVIDER_JAR: target/spsh-providers/keycloak-providers.jar
+        run: ./scripts/integration-test.sh
+
+      - name: Upload tested provider JAR
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keycloak-providers-jar
+          path: target/keycloak-providers-${{ env.REVISION }}.jar
+          if-no-files-found: error

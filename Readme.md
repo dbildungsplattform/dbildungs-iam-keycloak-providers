@@ -31,15 +31,44 @@ mvn test -DargLine=-Dnet.bytebuddy.experimental=true
 
 Test reports are written to `target/surefire-reports/`.
 
-The verification scripts have dependency-free Python tests with a local HTTP stub:
-Its start the integration tests.
+The scripts in `scripts/` have dependency-free Python tests with local stubs:
+
 ```bash
-python3 -B -m unittest discover -s scripts -p 'test_verify_scripts.py' -v
+python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
 ```
+
+## Integration Tests
+
+[`scripts/integration-test.sh`](./scripts/integration-test.sh) tests the mappers in a real `dbildungs-iam-keycloak` image. It starts Keycloak with the SPSH dev realm and a stub of the SPSH backend ([`scripts/spsh-api-stub.py`](./scripts/spsh-api-stub.py)) in Docker, creates a test user and uses `verify-oidc-token.sh` and `verify-saml-token.sh` to check that:
+
+- all OIDC claims and SAML attributes contain the stubbed backend data,
+- the mappers send the API key, `sub`, `keycloakClientId` and `includeEmailAddress` to the backend,
+- a backend error aborts OIDC token and SAML assertion issuance.
+
+Requires Docker, `curl`, `jq`, `openssl` and Python 3. Run it from this repository's root, with `dbildungs-iam-keycloak` checked out next to it:
+
+```bash
+mvn clean package
+mkdir -p target/spsh-providers && cp target/keycloak-providers-*-SNAPSHOT.jar target/spsh-providers/keycloak-providers.jar
+docker build --target development --build-context spsh-providers=target/spsh-providers \
+  -t spsh-keycloak-itest:local ../dbildungs-iam-keycloak
+KEYCLOAK_IMAGE=spsh-keycloak-itest:local \
+  REALM_FILE=../dbildungs-iam-keycloak/charts/dbildungs-iam-keycloak/dev-realm-spsh.json \
+  PROVIDER_JAR=target/spsh-providers/keycloak-providers.jar \
+  ./scripts/integration-test.sh
+```
+
+`--build-context spsh-providers=<dir>` replaces the provider release pinned in the `dbildungs-iam-keycloak` Dockerfile with `<dir>/keycloak-providers.jar`. Set `KEYCLOAK_PORT` if port 8080 is in use and `KEEP_CONTAINERS=1` to inspect the containers afterwards.
+
+CI ([`provider-tests.yml`](./.github/workflows/provider-tests.yml)) runs the unit tests, the script tests and the integration test for pull requests and pushes to `main`. Other branches can be tested via *Run workflow* (`workflow_dispatch`). The integration job also fails if `keycloak.version` in `pom.xml` differs from the Keycloak version of the `dbildungs-iam-keycloak` Dockerfile. `dbildungs-iam-keycloak` runs the same integration test against its own image before publishing it.
 
 ## Building the Provider
 
-Always use the Keycloak version from the [dbildungs-iam-keycloak Dockerfile on GitHub](https://github.com/dbildungsplattform/dbildungs-iam-keycloak/blob/main/Dockerfile) as the source of truth. Keep `keycloak.version` in `pom.xml` aligned with that image's Keycloak product version before building or testing. An image revision suffix is not part of the Keycloak product version and must not be included in the Maven dependency version.
+Always use the Keycloak version from the [dbildungs-iam-keycloak Dockerfile on GitHub](https://github.com/dbildungsplattform/dbildungs-iam-keycloak/blob/main/Dockerfile) as the source of truth. Keep `keycloak.version` in `pom.xml` aligned with that image's Keycloak product version before building or testing. An image revision suffix is not part of the Keycloak product version and must not be included in the Maven dependency version. CI enforces this; check it locally with:
+
+```bash
+./scripts/check-keycloak-version.sh ../dbildungs-iam-keycloak/Dockerfile
+```
 
 Build the provider JAR from the repository root:
 
@@ -47,7 +76,7 @@ Build the provider JAR from the repository root:
 mvn clean package
 ```
 
-The bundled JAR is written to `target/keycloak-providers-1.8.jar`.
+The bundled JAR is written to `target/keycloak-providers-0.0.0-SNAPSHOT.jar`. Local builds are always snapshots; release versions are set from the Git tag (see [Releasing](#releasing)).
 
 To also run the Maven verification phase, use:
 
@@ -71,22 +100,16 @@ To test local changes to the providers in a Keycloak instance started via `dbild
     ```bash
     mvn clean package
     ```
-    Result: `target/keycloak-providers-1.8.jar` (already bundled as a fat JAR with all dependencies via the `maven-shade-plugin`).
+    Result: `target/keycloak-providers-0.0.0-SNAPSHOT.jar` (already bundled as a fat JAR with all dependencies via the `maven-shade-plugin`).
 
-2. Copy the JAR into the Keycloak image project (replaces the older version already located there):
-    ```bash
-    cp target/keycloak-providers-1.8.jar ../dbildungs-iam-keycloak/src/providers/keycloak-providers-1.8.jar
-    ```
-
-3. Rebuild the local dev image of `dbildungs-iam-keycloak` (copies `src/providers/` into `/opt/keycloak/providers/` and runs `kc.sh build`):
+2. Rebuild the local dev image of `dbildungs-iam-keycloak` with this JAR instead of the pinned provider release:
     ```bash
     cd ../dbildungs-iam-keycloak
-    chmod +x build-dev.sh
-    ./build-dev.sh
+    ./build-dev.sh ../dbildungs-iam-keycloak-providers/target/keycloak-providers-0.0.0-SNAPSHOT.jar
     ```
     This tags the image as `ghcr.io/dbildungsplattform/dbildungs-iam-keycloak:latest` — the same name referenced by `dbildungs-iam-server/compose.yaml`. Docker Compose won't pull again as long as an image with this tag already exists locally.
 
-4. Recreate the Keycloak container in `dbildungs-iam-server` (a plain restart is not enough, the container must be recreated to actually use the new image):
+3. Recreate the Keycloak container in `dbildungs-iam-server` (a plain restart is not enough, the container must be recreated to actually use the new image):
     ```bash
     cd ../dbildungs-iam-server
     docker compose rm -sf keycloak
@@ -98,19 +121,27 @@ The admin console is then available at [http://localhost:8080/admin/master/conso
 
 To verify the providers, use the `vidis-test` OIDC client or the `saml-test` SAML client. Both have six V2 API mappers (`rolle`, `schulkennung`, `vorname`, `email`, `nachname`, `uid`), configured in the [development realm](../dbildungs-iam-keycloak/charts/dbildungs-iam-keycloak/dev-realm-spsh.json). Each mapper uses the current session's client ID and requests email data. The development `Lehrkraft` role grants access to both clients; `hschuster` is a seeded user with that role.
 
-## Deploying to dev / staging / production
+## Releasing
 
-This repository runs automated tests in CI but does not publish or deploy provider artifacts. The JAR you build locally (step 1 above) is target-agnostic — it's just a plain Java artifact, unrelated to any Docker `--target`. Once it's committed into `dbildungs-iam-keycloak/src/providers/`, it is picked up by **every** image build of that repository, because the `Dockerfile` copies `src/providers/` in its shared `base` stage, which both the `development` (local, `build-dev.sh`) and `deployment` (staging/production, built by CI) stages are derived from. So there is no separate build step needed for staging/production — the same JAR you already tested locally is exactly what ships everywhere.
+Provider JARs are never committed to `dbildungs-iam-keycloak`. Every change is released with its own SemVer version:
 
-Steps to actually get a change live:
+1. Merge your change into `main` here. CI must be green.
+2. Tag the merge commit with the next version and push the tag:
+    ```bash
+    git tag v1.9.0 && git push origin v1.9.0
+    ```
+3. [`release.yml`](./.github/workflows/release.yml) then:
+    - runs the unit, script and integration tests with version `1.9.0`,
+    - publishes a [GitHub Release](https://github.com/dbildungsplattform/dbildungs-iam-keycloak-providers/releases) with the tested `keycloak-providers-1.9.0.jar` and `keycloak-providers-1.9.0.jar.sha256`,
+    - opens a pull request in `dbildungs-iam-keycloak` that pins the release (`PROVIDERS_VERSION` and `PROVIDERS_SHA256` in its `Dockerfile`).
+4. Review that pull request. Its pipeline builds the image, runs the integration test and deploys a review namespace. After merging, release `dbildungs-iam-keycloak` as usual by pushing a SemVer tag there.
 
-1. Build the JAR (`mvn clean package`) and copy it into `../dbildungs-iam-keycloak/src/providers/`, as described above. If you changed the provider logic, consider bumping the `<version>` in [`pom.xml`](./pom.xml) (and the resulting JAR filename referenced in `Dockerfile`/`README.md` of `dbildungs-iam-keycloak`) so the change is traceable.
-2. Commit the updated JAR **in the `dbildungs-iam-keycloak` repository** (not here) on a feature/ticket branch, and push it.
-   - This alone already triggers `image-and-helm-publish-check-deploy-on-push-scheduled.yml`, which builds and publishes a Docker image (`target: deployment`) tagged with the ticket/branch identifier — usable to deploy the change to a review/staging environment.
-   - After merging that branch into `main`, the same workflow builds and publishes an image tagged with the commit hash and `latest`.
-3. To create an official, versioned production release, push a SemVer Git tag (e.g. `1.9.0`) on `dbildungs-iam-keycloak`. This triggers `create-release.yml`, which builds/publishes the `deployment` target image tagged with that version and releases the matching Helm chart.
+Required configuration in this repository:
 
-`build-dev.sh` (`--target development`) is only ever used for your local Docker container and is unrelated to this — it is never invoked by CI.
+- Secret `KEYCLOAK_REPO_TOKEN`: fine-grained token with *Contents* and *Pull requests* write access on `dbildungs-iam-keycloak`. The default `GITHUB_TOKEN` cannot push there, and its pushes would not trigger the `dbildungs-iam-keycloak` pipeline.
+- Optional variable `KEYCLOAK_REPO_REF` (default `main`): the `dbildungs-iam-keycloak` branch that tests use and that release pull requests target.
+
+`build-dev.sh` (`--target development`) is only ever used for your local Docker container — it is never invoked by CI.
 
 ## Verifying a token via curl (local & dev/feature deployment)
 
