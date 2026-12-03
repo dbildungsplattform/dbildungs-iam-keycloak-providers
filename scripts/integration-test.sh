@@ -158,9 +158,19 @@ curl -fsS -o /dev/null -X PUT "$STUB_URL/_stub/fail-subs" -d "[\"$USER_ID\"]"
 if CLIENT_ID=vidis-test "$SCRIPT_DIR/verify-oidc-token.sh" >/dev/null 2>&1; then
     die "OIDC token was issued although the SPSH backend failed."
 fi
-if CLIENT_ID=saml-test "$SCRIPT_DIR/verify-saml-token.sh" >/dev/null 2>&1; then
-    die "SAML assertion was issued although the SPSH backend failed."
+# verify-saml-token.sh also fails for an assertion without attributes, so inspect the raw response instead.
+SAML_ENDPOINT="$KEYCLOAK_URL/realms/$REALM/protocol/saml"
+SAML_REQUEST=$(python3 "$SCRIPT_DIR/verify-saml.py" request "$SAML_ENDPOINT" saml-test http://localhost:8765/saml)
+SAML_RESULT=$(curl -sS --connect-timeout 10 --max-time 60 -w $'\n%{http_code}' -X POST "$SAML_ENDPOINT" \
+    --basic --user "$TEST_USERNAME:$TEST_PASSWORD" -H 'Content-Type: text/xml; charset=utf-8' \
+    --data-binary "$SAML_REQUEST") || die "SAML request to $SAML_ENDPOINT failed to execute."
+SAML_STATUS="${SAML_RESULT##*$'\n'}"
+SAML_BODY="${SAML_RESULT%$'\n'*}"
+if grep -Eq '<([[:alnum:]_.-]+:)?(Encrypted)?Assertion[[:space:]/>]' <<<"$SAML_BODY"; then
+    die "SAML assertion was issued although the SPSH backend failed: $SAML_BODY"
 fi
+[[ "$SAML_STATUS" == "400" ]] \
+    || die "Expected the SAML mapper to reject the login with HTTP 400, got HTTP $SAML_STATUS: $SAML_BODY"
 LOGS=$(docker logs "$KEYCLOAK_CONTAINER" 2>&1)
 grep -q 'Failed to fetch or process SPSH API data for OIDC token' <<<"$LOGS" || die "OIDC mapper did not report the backend failure."
 grep -q 'Failed to fetch or process SPSH API data for SAML assertion' <<<"$LOGS" || die "SAML mapper did not report the backend failure."
