@@ -6,9 +6,11 @@
 
     <groupId>com.spsh</groupId>
     <artifactId>keycloak-providers</artifactId>
-    <version>1.8</version>
+    <version>${revision}</version>
 
     <properties>
+        <!-- Local builds are snapshots; the release workflow sets -Drevision from the Git tag (vX.Y.Z). -->
+        <revision>0.0.0-SNAPSHOT</revision>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
         <maven.compiler.release>17</maven.compiler.release>
