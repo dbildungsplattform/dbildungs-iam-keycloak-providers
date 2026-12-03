@@ -67,7 +67,8 @@ trap cleanup EXIT
 
 if [[ -n "$PROVIDER_JAR" ]]; then
     log "Checking that $KEYCLOAK_IMAGE contains $PROVIDER_JAR"
-    expected=$(sha256sum "$PROVIDER_JAR" | cut -d' ' -f1)
+    # sha256sum is not available on macOS by default; python3 is already required.
+    expected=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$PROVIDER_JAR")
     actual=$(docker run --rm --entrypoint sha256sum "$KEYCLOAK_IMAGE" "$PROVIDER_PATH" | cut -d' ' -f1) \
         || die "Image does not contain $PROVIDER_PATH."
     [[ "$actual" == "$expected" ]] || die "$PROVIDER_PATH in the image ($actual) is not $PROVIDER_JAR ($expected)."
